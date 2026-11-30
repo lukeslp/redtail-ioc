@@ -14,18 +14,36 @@ known_hashes="59c29436755b0778e968d49feeae20ed65f5fa5e35f9f7965b8ed93420db91e5
 fe06ffa4ef7b99653a7affe15c27f0687cb21320e5651ec76cc90f2aadd83ce0
 5a98b6905571d0b5d8e4ff06877601006c3c84e01e86596405d4b5217b67af9d"
 
+# File names, process names and cron lines below are chosen by whoever owns the
+# box. Print them with control characters shown as ^X and newlines as \n, so an
+# escape sequence or a fake line can't rewrite the report.
+safe() { printf '%s' "$1" | LC_ALL=C cat -v | LC_ALL=C awk 'NR>1{printf "\\n"} {printf "%s", $0}'; }
+show() { LC_ALL=C cat -v | sed 's/^/        /'; }
 say()  { printf '\n=== %s ===\n' "$1"; }
-flag() { printf '  [!] %s\n' "$1"; hits=$((hits+1)); }
-ok()   { printf '  [ok] %s\n' "$1"; }
+flag() { printf '  [!] %s\n' "$(safe "$1")"; hits=$((hits+1)); }
+ok()   { printf '  [ok] %s\n' "$(safe "$1")"; }
 notes=0
-warn() { printf '  [?] %s\n' "$1"; notes=$((notes+1)); }
+warn() { printf '  [?] %s\n' "$(safe "$1")"; notes=$((notes+1)); }
 
 confirm_hash() {
+  local f=$1 h sz
   command -v sha256sum >/dev/null 2>&1 || return 0
-  # Hash from stdin: sha256sum escapes odd file names, which would hide a match.
-  local h; h=$({ sha256sum < "$1"; } 2>/dev/null | awk '{print $1}')
-  [ -n "$h" ] || return 0
-  if printf '%s\n' "$known_hashes" | grep -qi "^$h$"; then
+  # The attacker can swap this for a FIFO, a symlink to /dev/zero or something
+  # huge after we found it. Regular files only, 64 MB at most (the samples are
+  # a few MB), and a time limit where timeout(1) exists.
+  [ -f "$f" ] && [ ! -L "$f" ] || return 0
+  sz=$(stat -c %s -- "$f" 2>/dev/null || stat -f %z -- "$f" 2>/dev/null)
+  case $sz in ''|*[!0-9]*) return 0;; esac
+  if [ "$sz" -gt 67108864 ]; then warn "not hashed, over 64 MB: $f"; return 0; fi
+  if command -v timeout >/dev/null 2>&1; then
+    h=$(timeout 10 sha256sum -- "$f" 2>/dev/null)
+  else
+    h=$(sha256sum -- "$f" 2>/dev/null)
+  fi
+  # GNU sha256sum starts the line with a backslash when the name needs escaping.
+  h=${h#\\}; h=${h%%[[:space:]]*}
+  case $h in ''|*[!0-9a-fA-F]*) return 0;; esac
+  if printf '%s\n' "$known_hashes" | grep -qix "$h"; then
     flag "  ^ sha256 matches a known incident sample ($h)"
   fi
 }
@@ -60,17 +78,20 @@ for f in /etc/hosts.allow /etc/hosts.deny; do
 done
 
 say "3. Hidden files at the filesystem root (RedTail drop pattern)"
-found=$(find / -maxdepth 1 -name '.*' ! -name '.' ! -name '..' \
-          ! -name '.dockerenv' ! -name '.autorelabel' \( -type f -o -type l -o -type d \) 2>/dev/null)
-if [ -n "$found" ]; then
-  flag "hidden entries at /: $(echo "$found" | tr '\n' ' ')"
-  while IFS= read -r hf; do [ -n "$hf" ] && [ -f "$hf" ] && confirm_hash "$hf"; done < <(printf '%s\n' "$found")
+# NUL-separated: a newline in a file name must not split it into fake paths.
+found=(); while IFS= read -r -d '' hf; do found+=("$hf"); done < <(
+  find / -maxdepth 1 -name '.*' ! -name '.' ! -name '..' ! -name '.dockerenv' \
+       ! -name '.autorelabel' \( -type f -o -type l -o -type d \) -print0 2>/dev/null)
+if [ "${#found[@]}" -gt 0 ]; then
+  flag "hidden entries at /: ${found[*]}"
+  for hf in "${found[@]}"; do confirm_hash "$hf"; done
 else ok "none (ignoring the benign .dockerenv/.autorelabel)"; fi
 # RedTail's fallback drop spots when / isn't writable.
-tmpx=$(find /tmp /var/tmp /dev/shm -maxdepth 1 -name '.*' -type f -perm -100 2>/dev/null)
-if [ -n "$tmpx" ]; then
-  flag "hidden executables in /tmp, /var/tmp or /dev/shm: $(echo "$tmpx" | tr '\n' ' ')"
-  while IFS= read -r hf; do [ -n "$hf" ] && confirm_hash "$hf"; done < <(printf '%s\n' "$tmpx")
+tmpx=(); while IFS= read -r -d '' hf; do tmpx+=("$hf"); done < <(
+  find /tmp /var/tmp /dev/shm -maxdepth 1 -name '.*' -type f -perm -100 -print0 2>/dev/null)
+if [ "${#tmpx[@]}" -gt 0 ]; then
+  flag "hidden executables in /tmp, /var/tmp or /dev/shm: ${tmpx[*]}"
+  for hf in "${tmpx[@]}"; do confirm_hash "$hf"; done
 else ok "no hidden executables in /tmp, /var/tmp, /dev/shm"; fi
 
 say "4. Process disguises"
@@ -147,7 +168,7 @@ m6=$(grep -rslI \
        /etc /root 2>/dev/null)
 if [ -n "$m6" ]; then
   flag "miner strings under /etc or /root - could be real, could be more of your own notes; eyeball them:"
-  printf '%s\n' "$m6" | sed 's/^/        /'
+  printf '%s\n' "$m6" | show
 else ok "no miner strings in /etc or /root (history, scanner rules, and repo excluded; binaries not scanned)"; fi
 
 say "7. Hidden files run at boot, on a schedule, or at login (RedTail reinstall)"
@@ -156,42 +177,77 @@ say "7. Hidden files run at boot, on a schedule, or at login (RedTail reinstall)
 # on the line counts, including 'sh -c "/tmp/.x"' and '/tmp/.x;curl ...'.
 # [!] a dot-name directly under /, /tmp, /var/tmp or /dev/shm.
 # [?] any other word or path component starting with a dot. Often benign; review it.
-strong_re='(^|[^[:alnum:]_.~})*])(/tmp|/var/tmp|/dev/shm)?/\.[^./[:space:]]'
+# A dot-name is anything starting with '.' except '.' and '..' themselves ('..x'
+# counts). '//' and '/./' between components don't hide it.
+strong_re='(^|[^[:alnum:]_.~})*])(/(\.?/)*(tmp|var/(\.?/)*tmp|dev/(\.?/)*shm))?/(\.?/)*\.([^./[:space:]]|\.[^/[:space:]])'
 # shellcheck disable=SC2016
-broad_re='(^|[[:space:]/"'"'"'=;&|(`])\.[^./[:space:]]'
+broad_re='(^|[[:space:]/"'"'"'=;&|(`])\.([^./[:space:]]|\.[^/[:space:]])'
 n7=0
 scan_hidden() { # scan_hidden <all|strong> <line filter ERE> <label> <text>
   local s b
   s=$(printf '%s\n' "$4" | grep -vE '^[[:space:]]*#' | grep -E "$2" | grep -E "$strong_re")
   if [ -n "$s" ]; then
-    flag "$3 runs a hidden file:"; printf '%s\n' "$s" | sed 's/^/        /'; n7=1; return 0
+    flag "$3 runs a hidden file:"; printf '%s\n' "$s" | show; n7=1; return 0
   fi
   [ "$1" = all ] || return 0
   b=$(printf '%s\n' "$4" | grep -vE '^[[:space:]]*#' | grep -E "$2" | grep -E "$broad_re")
   if [ -n "$b" ]; then
-    warn "$3 runs or reads a dot-path (often benign; review):"; printf '%s\n' "$b" | sed 's/^/        /'; n7=1
+    warn "$3 runs or reads a dot-path (often benign; review):"; printf '%s\n' "$b" | show; n7=1
   fi
 }
 scan_files() { # scan_files <all|strong> <line filter ERE> <file>...
   local mode=$1 filt=$2 f; shift 2
-  while IFS= read -r f; do
+  # Loop over the glob results in bash, not 'grep -l' output, so odd names stay whole.
+  for f in "$@"; do
     [ -f "$f" ] && [ -r "$f" ] || continue
+    grep -qE "$strong_re|$broad_re" "$f" 2>/dev/null || continue
     scan_hidden "$mode" "$filt" "$f" "$(cat "$f" 2>/dev/null)"
-  done < <(grep -lE "$strong_re|$broad_re" "$@" 2>/dev/null)
+  done
 }
 # As root the spool covers every user's crontab; otherwise read your own.
 [ "${EUID:-0}" -ne 0 ] && scan_hidden all . "your crontab" "$(crontab -l 2>/dev/null)"
 scan_files all . /var/spool/cron/crontabs/* /var/spool/cron/* /etc/crontab /etc/cron.d/*
 scan_files all . /etc/rc.local /etc/rc.d/rc.local
 units=(/etc/systemd/system/*.service /etc/systemd/system/*/*.conf /run/systemd/system/*.service
-       /usr/lib/systemd/system/*.service /root/.config/systemd/user/*.service
-       /home/*/.config/systemd/user/*.service)
+       /usr/lib/systemd/system/*.service /root/.config/systemd/user/*.service)
 [ /lib/systemd/system -ef /usr/lib/systemd/system ] || units+=(/lib/systemd/system/*.service)
-scan_files all '^[[:space:]]*Exec[A-Za-z]*=' "${units[@]}"
+exec_re='^[[:space:]]*Exec[A-Za-z]*='
+scan_files all "$exec_re" "${units[@]}"
 # Login scripts source other dotfiles all the time, so only the [!] pattern counts there.
 scan_files strong . /etc/profile /etc/profile.d/* /etc/bash.bashrc /etc/environment \
-  /root/.bashrc /root/.profile /root/.bash_profile /.profile /.bashrc \
-  /home/*/.bashrc /home/*/.profile /home/*/.bash_profile
+  /root/.bashrc /root/.profile /root/.bash_profile
+# Files under a home belong to that user, who could point them at /etc/shadow.
+# Report links and files owned by someone else instead of reading them as root.
+user_file_ok() { # user_file_ok <file> <home>
+  local f=$1 home=$2 real rhome own howner
+  rhome=$(readlink -f -- "$home" 2>/dev/null); [ "$rhome" = / ] && rhome=""
+  real=$(readlink -f -- "$f" 2>/dev/null)
+  if [ -L "$f" ]; then
+    if [ -n "$rhome" ] && case $real in "$rhome"/*) true;; *) false;; esac; then
+      warn "symlinked startup file, not read: $f -> $(readlink -- "$f" 2>/dev/null)"
+    else
+      flag "symlinked startup file points outside its home, not read: $f -> $(readlink -- "$f" 2>/dev/null)"
+    fi
+    return 1
+  fi
+  case $real in "$rhome"/*) ;; *) flag "startup file reached through a linked directory, not read: $f -> $real"; return 1;; esac
+  own=$(stat -c %u -- "$f" 2>/dev/null || stat -f %u -- "$f" 2>/dev/null)
+  howner=$(stat -c %u -- "$home" 2>/dev/null || stat -f %u -- "$home" 2>/dev/null)
+  if [ "$own" != 0 ] && [ "$own" != "$howner" ]; then
+    flag "startup file owned by uid $own, not its home's owner or root, not read: $f"; return 1
+  fi
+  return 0
+}
+for f in /.profile /.bashrc /home/*/.bashrc /home/*/.profile /home/*/.bash_profile \
+         /home/*/.config/systemd/user/*.service; do
+  [ -e "$f" ] || [ -L "$f" ] || continue
+  case $f in /home/*) h=${f#/home/}; h=/home/${h%%/*};; *) h=/;; esac
+  user_file_ok "$f" "$h" || { n7=1; continue; }
+  case $f in
+    *.service) scan_files all "$exec_re" "$f";;
+    *) scan_files strong . "$f";;
+  esac
+done
 [ "$n7" -eq 0 ] && ok "no hidden files in crontabs, rc.local, systemd Exec lines or login scripts"
 
 say "8. LD_PRELOAD rootkit (/etc/ld.so.preload)"
@@ -230,14 +286,14 @@ dfm=$(awk '$1=="esp4" || $1=="esp6" || $1=="rxrpc" {printf "%s ", $1}' /proc/mod
 say "11. authorized_keys mtime vs. last logins (re-planted keys)"
 # /.ssh is where this attacker put their own key (a home directory of /).
 for k in /root/.ssh/authorized_keys /root/.ssh/authorized_keys2 /.ssh/authorized_keys /home/*/.ssh/authorized_keys /home/*/.ssh/authorized_keys2; do
-  [ -e "$k" ] && printf '  %s  modified: %s\n' "$k" "$(stat -c %y "$k" 2>/dev/null || stat -f %Sm "$k" 2>/dev/null)"
+  [ -e "$k" ] && printf '  %s  modified: %s\n' "$(safe "$k")" "$(stat -c %y -- "$k" 2>/dev/null || stat -f %Sm -- "$k" 2>/dev/null)"
 done
 # RedTail's setup script locks its key in with chattr +ia.
 kattr=$(lsattr /root/.ssh/authorized_keys* /.ssh/authorized_keys* /home/*/.ssh/authorized_keys* 2>/dev/null | awk '$1 ~ /[ia]/{print}')
 [ -n "$kattr" ] && flag "immutable/append-only authorized_keys: $kattr"
 if command -v last >/dev/null 2>&1; then
   printf '  recent logins (compare against the key times above):\n'
-  last -i 2>/dev/null | head -5 | sed 's/^/    /'
+  last -i 2>/dev/null | head -5 | LC_ALL=C cat -v | sed 's/^/    /'
 fi
 
 printf '\n----------------------------------------\n'
