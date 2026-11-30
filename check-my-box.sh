@@ -37,6 +37,13 @@ else
   if printf '%s\n' "$eff" | grep -qi '^passwordauthentication yes'; then
     flag "PasswordAuthentication is on (brute-forceable)"
   else ok "password auth disabled"; fi
+  # With UsePAM, keyboard-interactive still takes passwords when PasswordAuthentication
+  # is off. (OpenSSH before 8.7 also needs ChallengeResponseAuthentication yes.)
+  if printf '%s\n' "$eff" | grep -qi '^kbdinteractiveauthentication yes' &&
+     printf '%s\n' "$eff" | grep -qi '^usepam yes' &&
+     ! printf '%s\n' "$eff" | grep -qi '^challengeresponseauthentication no'; then
+    flag "KbdInteractiveAuthentication + UsePAM: passwords still work through PAM"
+  fi
   if printf '%s\n' "$eff" | grep -qi '^permitrootlogin yes'; then
     flag "PermitRootLogin yes (root can log in with a password)"
   elif printf '%s\n' "$eff" | grep -qiE '^permitrootlogin (without-password|prohibit-password|forced-commands-only)'; then
@@ -58,14 +65,33 @@ if [ -n "$found" ]; then
   flag "hidden entries at /: $(echo "$found" | tr '\n' ' ')"
   while IFS= read -r hf; do [ -n "$hf" ] && [ -f "$hf" ] && confirm_hash "$hf"; done < <(printf '%s\n' "$found")
 else ok "none (ignoring the benign .dockerenv/.autorelabel)"; fi
+# RedTail's fallback drop spots when / isn't writable.
+tmpx=$(find /tmp /var/tmp /dev/shm -maxdepth 1 -name '.*' -type f -perm -100 2>/dev/null)
+if [ -n "$tmpx" ]; then
+  flag "hidden executables in /tmp, /var/tmp or /dev/shm: $(echo "$tmpx" | tr '\n' ' ')"
+  while IFS= read -r hf; do [ -n "$hf" ] && confirm_hash "$hf"; done < <(printf '%s\n' "$tmpx")
+else ok "no hidden executables in /tmp, /var/tmp, /dev/shm"; fi
 
 say "4. Process disguises"
 # root php-fpm master is normal; match a root 'pool' worker by argv (comm is truncated).
+# RedTail has also been seen as 'postgres: ...', and real postgres refuses to run as root.
 # [p]hp-fpm bracket trick so this grep can't match its own command line under sudo.
 # shellcheck disable=SC2009
-if ps -eo user=,args= 2>/dev/null | grep -Eq '^root[[:space:]].*[p]hp-fpm: pool'; then
-  flag "a ROOT-owned 'php-fpm: pool' worker exists (real pool workers run as www-data)"
-else ok "no root-owned php-fpm pool impostor"; fi
+if ps -eo user=,args= 2>/dev/null | grep -Eq '^root[[:space:]]+(.*[p]hp-fpm: pool|[p]ostgres: )'; then
+  flag "a ROOT-owned 'php-fpm: pool' or 'postgres:' process exists (real ones run as www-data / postgres)"
+else ok "no root-owned php-fpm pool or postgres impostor"; fi
+# Kernel threads have an empty cmdline and no exe link. A bracketed name with a
+# binary behind it is userland in a kernel-thread costume, whatever its arguments.
+kfake=""
+for pd in /proc/[0-9]*; do
+  exe=$(readlink "$pd/exe" 2>/dev/null) || continue
+  arg0=""
+  IFS= read -r -d '' arg0 2>/dev/null < "$pd/cmdline" || true
+  case $arg0 in '['*) kfake="$kfake ${pd#/proc/}:${arg0}=>${exe}";; esac
+done
+if [ -n "$kfake" ]; then
+  flag "bracketed 'kernel thread' names backed by a real binary (pid:name=>exe):$kfake"
+else ok "no fake kernel threads in /proc (needs root to see other users' processes)"; fi
 # need comm and args together; pgrep can't do that.
 # shellcheck disable=SC2009
 if ps -eo comm=,args= 2>/dev/null | grep -E '\[kworker' | grep -qiE 'stratum|moneroocean|xmrig|--coin|\.stream'; then
@@ -74,7 +100,7 @@ else ok "no kworker-masked miner (see check 9 for the socket tell)"; fi
 
 say "5. Known persistence artifacts"
 p5=0
-for p in /etc/cron.hourly/gcc.sh \
+for p in /etc/cron.hourly/gcc.sh /etc/cron.hourly/gcc4.sh \
          /lib/libudev.so /lib/libudev.so.6 /usr/lib/libudev.so \
          /usr/bin/mziqfzmynp /etc/init.d/mziqfzmynp \
          /usr/bin/zjkuqmfgib /etc/init.d/zjkuqmfgib \
@@ -86,9 +112,26 @@ for p in /etc/cron.hourly/gcc.sh \
   if [ -e "$p" ]; then flag "present: $p"; p5=1; confirm_hash "$p"; fi
 done
 [ "$p5" -eq 0 ] && ok "none of the named artifacts present"
-# Malware sometimes sets +i on its cron files to resist deletion.
-imm=$(lsattr /etc/cron.hourly/* /etc/cron.d/* 2>/dev/null | awk '$1 ~ /i/{print}')
-[ -n "$imm" ] && flag "immutable (+i) cron files: $imm"
+# XorDDoS also runs gcc.sh from /etc/crontab every three minutes.
+if grep -Eq '^[^#]*/etc/cron\.hourly/gcc[0-9]*\.sh' /etc/crontab 2>/dev/null; then
+  flag "/etc/crontab runs /etc/cron.hourly/gcc*.sh (XorDDoS)"
+fi
+# The two names above are random per infection. The family's pattern is ten
+# lowercase letters, with the same name in /etc/init.d and /usr/bin or /bin.
+for s in /etc/init.d/*; do
+  n=${s##*/}
+  case $n in *[!a-z]*) continue;; esac
+  [ "${#n}" -eq 10 ] || continue
+  for b in "/usr/bin/$n" "/bin/$n"; do
+    if [ -e "$b" ]; then
+      warn "init script with a 10-letter twin binary, XorDDoS-style: $s + $b"
+      confirm_hash "$s"; confirm_hash "$b"; break
+    fi
+  done
+done
+# Malware sometimes sets +i (or +a) on its cron files to resist deletion.
+imm=$(lsattr /etc/cron.hourly/* /etc/cron.d/* 2>/dev/null | awk '$1 ~ /[ia]/{print}')
+[ -n "$imm" ] && flag "immutable/append-only cron files: $imm"
 
 say "6. Miner config strings in the usual spots"
 # Exclude shell history (your own IR commands land here) and security-tool rule
@@ -142,15 +185,23 @@ if awk -F: '$3==0 && $1!="root"{print $1}' /etc/passwd | grep -q .; then
   flag "a non-root account has UID 0: $(awk -F: '$3==0 && $1!="root"{print $1}' /etc/passwd | tr '\n' ' ')"
 else ok "root is the only UID 0"; fi
 # DirtyFrag empties root's passwd field; on shadow systems check /etc/shadow too.
+# It writes through the page cache, not the disk, so after a reboot or a cache
+# drop this check comes back clean even on a box it was used on.
 if grep -q '^root::' /etc/passwd; then flag "root has an EMPTY password field in /etc/passwd"; else ok "root passwd field intact"; fi
 if [ -r /etc/shadow ]; then
   if grep -q '^root::' /etc/shadow; then flag "root has an EMPTY password in /etc/shadow"; else ok "root shadow entry intact"; fi
 else warn "/etc/shadow not readable (run as root to check it too)"; fi
+dfm=$(awk '$1=="esp4" || $1=="esp6" || $1=="rxrpc" {printf "%s ", $1}' /proc/modules 2>/dev/null)
+[ -n "$dfm" ] && warn "modules DirtyFrag needs are loaded: ${dfm}(fine on a patched kernel; otherwise see the DirtyFrag advisory's mitigation)"
 
 say "11. authorized_keys mtime vs. last logins (re-planted keys)"
-for k in /root/.ssh/authorized_keys /root/.ssh/authorized_keys2 /home/*/.ssh/authorized_keys /home/*/.ssh/authorized_keys2; do
+# /.ssh is where this attacker put their own key (a home directory of /).
+for k in /root/.ssh/authorized_keys /root/.ssh/authorized_keys2 /.ssh/authorized_keys /home/*/.ssh/authorized_keys /home/*/.ssh/authorized_keys2; do
   [ -e "$k" ] && printf '  %s  modified: %s\n' "$k" "$(stat -c %y "$k" 2>/dev/null || stat -f %Sm "$k" 2>/dev/null)"
 done
+# RedTail's setup script locks its key in with chattr +ia.
+kattr=$(lsattr /root/.ssh/authorized_keys* /.ssh/authorized_keys* /home/*/.ssh/authorized_keys* 2>/dev/null | awk '$1 ~ /[ia]/{print}')
+[ -n "$kattr" ] && flag "immutable/append-only authorized_keys: $kattr"
 if command -v last >/dev/null 2>&1; then
   printf '  recent logins (compare against the key times above):\n'
   last -i 2>/dev/null | head -5 | sed 's/^/    /'
