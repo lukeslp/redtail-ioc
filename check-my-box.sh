@@ -6,7 +6,6 @@
 
 set -u
 hits=0
-selfdir=$(cd "$(dirname "$0")" 2>/dev/null && pwd || echo /nonexistent)
 # Known-bad hashes from iocs.txt.
 known_hashes="59c29436755b0778e968d49feeae20ed65f5fa5e35f9f7965b8ed93420db91e5
 74d31cac40d98ee64df2a0c29ceb229d12ac5fa699c2ee512fc69360f0cf68c5
@@ -22,7 +21,8 @@ warn() { printf '  [?] %s\n' "$1"; }
 
 confirm_hash() {
   command -v sha256sum >/dev/null 2>&1 || return 0
-  local h; h=$(sha256sum "$1" 2>/dev/null | awk '{print $1}')
+  # Hash from stdin: sha256sum escapes odd file names, which would hide a match.
+  local h; h=$({ sha256sum < "$1"; } 2>/dev/null | awk '{print $1}')
   [ -n "$h" ] || return 0
   if printf '%s\n' "$known_hashes" | grep -qi "^$h$"; then
     flag "  ^ sha256 matches a known incident sample ($h)"
@@ -37,8 +37,10 @@ else
   if printf '%s\n' "$eff" | grep -qi '^passwordauthentication yes'; then
     flag "PasswordAuthentication is on (brute-forceable)"
   else ok "password auth disabled"; fi
-  if printf '%s\n' "$eff" | grep -qiE '^permitrootlogin (yes|without-password|prohibit-password)'; then
-    flag "PermitRootLogin allows root over SSH"
+  if printf '%s\n' "$eff" | grep -qi '^permitrootlogin yes'; then
+    flag "PermitRootLogin yes (root can log in with a password)"
+  elif printf '%s\n' "$eff" | grep -qiE '^permitrootlogin (without-password|prohibit-password|forced-commands-only)'; then
+    warn "root SSH login allowed with keys only (Debian/Ubuntu default; fine if you meant it)"
   else ok "root SSH login not enabled"; fi
 fi
 
@@ -90,25 +92,31 @@ imm=$(lsattr /etc/cron.hourly/* /etc/cron.d/* 2>/dev/null | awk '$1 ~ /i/{print}
 
 say "6. Miner config strings in the usual spots"
 # Exclude shell history (your own IR commands land here) and security-tool rule
-# dirs (nuclei/yara templates are full of miner strings by design), plus this repo.
+# dirs (nuclei/yara templates are full of miner strings by design), plus this
+# repo's own files by name. (Excluding the script's directory instead would skip
+# all of /root when it is run from there.)
 m6=$(grep -rslI \
        --exclude='*_history' \
        --exclude-dir=nuclei-templates --exclude-dir=yara --exclude-dir=.git \
        --exclude=iocs.txt --exclude=check-my-box.sh --exclude=README.md \
        -e 'moneroocean' -e 'stratum+tcp' -e '--coin=monero' -e 'gulf.moneroocean.stream' \
-       /etc /root 2>/dev/null | grep -v "^$selfdir")
+       /etc /root 2>/dev/null)
 if [ -n "$m6" ]; then
   flag "miner strings under /etc or /root - could be real, could be more of your own notes; eyeball them:"
   printf '%s\n' "$m6" | sed 's/^/        /'
 else ok "no miner strings in /etc or /root (history, scanner rules, and repo excluded; binaries not scanned)"; fi
 
-say "7. Root crontab for @reboot droppers (RedTail reinstall)"
-c7=0
-crontab -l 2>/dev/null | grep -vE '^[[:space:]]*#' | grep -qE '@reboot[[:space:]]+/\.' && c7=1
-for cf in /var/spool/cron/crontabs/root /var/spool/cron/root; do
-  [ -r "$cf" ] && grep -qE '@reboot[[:space:]]+/\.' "$cf" 2>/dev/null && c7=1
+say "7. Crontabs for @reboot droppers (RedTail reinstall)"
+# RedTail adds '@reboot <hidden copy>' to the crontab of whichever user ran it.
+# The copy is a dot-file at / here, but /tmp, /var/tmp or /dev/shm elsewhere.
+reboot_re='^[[:space:]]*@reboot[[:space:]]+[^[:space:]]*/\.[^/[:space:]]+([[:space:]]|$)'
+c7=""
+crontab -l 2>/dev/null | grep -qE "$reboot_re" && c7="(crontab -l)"
+for cf in /var/spool/cron/crontabs/* /var/spool/cron/*; do
+  [ -f "$cf" ] && [ -r "$cf" ] || continue
+  grep -qE "$reboot_re" "$cf" 2>/dev/null && c7="$c7 $cf"
 done
-if [ "$c7" -eq 1 ]; then flag "a crontab has an @reboot entry pointing at a hidden root path"; else ok "no @reboot hidden-path cron entry"; fi
+if [ -n "$c7" ]; then flag "@reboot entry that runs a hidden file: $c7"; else ok "no @reboot hidden-file cron entry (all users' crontabs when run as root)"; fi
 
 say "8. LD_PRELOAD rootkit (/etc/ld.so.preload)"
 if [ -s /etc/ld.so.preload ]; then
@@ -119,9 +127,11 @@ say "9. Network: live connections to the incident's C2 / mining infrastructure"
 if command -v ss >/dev/null 2>&1; then
   conns=$(ss -tnp 2>/dev/null || ss -tn 2>/dev/null)
   n9=0
-  for ioc in 130.12.180.51 45.148.10.68 91.142.79.135 :10256; do
-    printf '%s\n' "$conns" | grep -qF "$ioc" && { flag "active connection involving $ioc"; n9=1; }
+  # Whole-address matches only, so 145.148.10.68 doesn't trip 45.148.10.68.
+  for ioc in 130.12.180.51 45.148.10.68 91.142.79.135; do
+    printf '%s\n' "$conns" | grep -qE "(^|[^0-9.])${ioc//./\\.}[]:]" && { flag "active connection involving $ioc"; n9=1; }
   done
+  printf '%s\n' "$conns" | grep -qE ':10256([[:space:]]|$)' && { flag "active connection on port 10256 (the MoneroOcean pool port used here)"; n9=1; }
   # Real kworkers are kernel threads with no sockets; one owning a TCP socket is a miner.
   printf '%s\n' "$conns" | grep -qi 'kworker' && { flag "a process named [kworker] owns a TCP socket (kernel threads never do)"; n9=1; }
   [ "$n9" -eq 0 ] && ok "no connections to the named C2 IPs, pool port, or kworker-owned sockets"
