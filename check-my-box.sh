@@ -17,7 +17,8 @@ fe06ffa4ef7b99653a7affe15c27f0687cb21320e5651ec76cc90f2aadd83ce0
 say()  { printf '\n=== %s ===\n' "$1"; }
 flag() { printf '  [!] %s\n' "$1"; hits=$((hits+1)); }
 ok()   { printf '  [ok] %s\n' "$1"; }
-warn() { printf '  [?] %s\n' "$1"; }
+notes=0
+warn() { printf '  [?] %s\n' "$1"; notes=$((notes+1)); }
 
 confirm_hash() {
   command -v sha256sum >/dev/null 2>&1 || return 0
@@ -149,17 +150,49 @@ if [ -n "$m6" ]; then
   printf '%s\n' "$m6" | sed 's/^/        /'
 else ok "no miner strings in /etc or /root (history, scanner rules, and repo excluded; binaries not scanned)"; fi
 
-say "7. Crontabs for @reboot droppers (RedTail reinstall)"
-# RedTail adds '@reboot <hidden copy>' to the crontab of whichever user ran it.
-# The copy is a dot-file at / here, but /tmp, /var/tmp or /dev/shm elsewhere.
-reboot_re='^[[:space:]]*@reboot[[:space:]]+[^[:space:]]*/\.[^/[:space:]]+([[:space:]]|$)'
-c7=""
-crontab -l 2>/dev/null | grep -qE "$reboot_re" && c7="(crontab -l)"
-for cf in /var/spool/cron/crontabs/* /var/spool/cron/*; do
-  [ -f "$cf" ] && [ -r "$cf" ] || continue
-  grep -qE "$reboot_re" "$cf" 2>/dev/null && c7="$c7 $cf"
-done
-if [ -n "$c7" ]; then flag "@reboot entry that runs a hidden file: $c7"; else ok "no @reboot hidden-file cron entry (all users' crontabs when run as root)"; fi
+say "7. Hidden files run at boot, on a schedule, or at login (RedTail reinstall)"
+# RedTail adds '@reboot <hidden copy>' to the crontab of whichever user ran it; the
+# copy is a dot-file at / here, in /tmp, /var/tmp or /dev/shm elsewhere. Any word
+# on the line counts, including 'sh -c "/tmp/.x"' and '/tmp/.x;curl ...'.
+# [!] a dot-name directly under /, /tmp, /var/tmp or /dev/shm.
+# [?] any other word or path component starting with a dot. Often benign; review it.
+strong_re='(^|[^[:alnum:]_.~})*])(/tmp|/var/tmp|/dev/shm)?/\.[^./[:space:]]'
+# shellcheck disable=SC2016
+broad_re='(^|[[:space:]/"'"'"'=;&|(`])\.[^./[:space:]]'
+n7=0
+scan_hidden() { # scan_hidden <all|strong> <line filter ERE> <label> <text>
+  local s b
+  s=$(printf '%s\n' "$4" | grep -vE '^[[:space:]]*#' | grep -E "$2" | grep -E "$strong_re")
+  if [ -n "$s" ]; then
+    flag "$3 runs a hidden file:"; printf '%s\n' "$s" | sed 's/^/        /'; n7=1; return 0
+  fi
+  [ "$1" = all ] || return 0
+  b=$(printf '%s\n' "$4" | grep -vE '^[[:space:]]*#' | grep -E "$2" | grep -E "$broad_re")
+  if [ -n "$b" ]; then
+    warn "$3 runs or reads a dot-path (often benign; review):"; printf '%s\n' "$b" | sed 's/^/        /'; n7=1
+  fi
+}
+scan_files() { # scan_files <all|strong> <line filter ERE> <file>...
+  local mode=$1 filt=$2 f; shift 2
+  while IFS= read -r f; do
+    [ -f "$f" ] && [ -r "$f" ] || continue
+    scan_hidden "$mode" "$filt" "$f" "$(cat "$f" 2>/dev/null)"
+  done < <(grep -lE "$strong_re|$broad_re" "$@" 2>/dev/null)
+}
+# As root the spool covers every user's crontab; otherwise read your own.
+[ "${EUID:-0}" -ne 0 ] && scan_hidden all . "your crontab" "$(crontab -l 2>/dev/null)"
+scan_files all . /var/spool/cron/crontabs/* /var/spool/cron/* /etc/crontab /etc/cron.d/*
+scan_files all . /etc/rc.local /etc/rc.d/rc.local
+units=(/etc/systemd/system/*.service /etc/systemd/system/*/*.conf /run/systemd/system/*.service
+       /usr/lib/systemd/system/*.service /root/.config/systemd/user/*.service
+       /home/*/.config/systemd/user/*.service)
+[ /lib/systemd/system -ef /usr/lib/systemd/system ] || units+=(/lib/systemd/system/*.service)
+scan_files all '^[[:space:]]*Exec[A-Za-z]*=' "${units[@]}"
+# Login scripts source other dotfiles all the time, so only the [!] pattern counts there.
+scan_files strong . /etc/profile /etc/profile.d/* /etc/bash.bashrc /etc/environment \
+  /root/.bashrc /root/.profile /root/.bash_profile /.profile /.bashrc \
+  /home/*/.bashrc /home/*/.profile /home/*/.bash_profile
+[ "$n7" -eq 0 ] && ok "no hidden files in crontabs, rc.local, systemd Exec lines or login scripts"
 
 say "8. LD_PRELOAD rootkit (/etc/ld.so.preload)"
 if [ -s /etc/ld.so.preload ]; then
@@ -213,3 +246,4 @@ if [ "$hits" -eq 0 ]; then
 else
   printf '%d flag(s). Eyeball each before you trust it: your own IR history and scanner\nrules trip check 6, and check 4 catches transients. A real hit while an intruder\nstill has access means cleaning will not hold until you cut that access first.\n' "$hits"
 fi
+if [ "$notes" -gt 0 ]; then printf '%d [?] item(s) above are judgment calls. Read them too.\n' "$notes"; fi
