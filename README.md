@@ -6,7 +6,7 @@ I wouldn't have caught this if they didn't make a stupid mistake too (locking me
 
 The useful part is below: IOCs, timestamps, and a read-only checklist for people smarter than me. When something like this happens I love when I can find anything online, so here is that.
 
-For three minutes, I fulfilled my lifetime goal of dual wielding AIs to battle someone with root! 🧙🏻‍♂️ Someone tell twelve year old me*
+For three minutes, I fulfilled my lifetime goal of dual wielding LLMs to battle someone with root! 🧙🏻‍♂️ Someone tell twelve year old me*
 
 ### Four things were stacked on the box:
 
@@ -21,17 +21,20 @@ Anyway.
 
 ## Files
 
-- **[`iocs.txt`](iocs.txt)**: hashes, C2 IPs with abuse contacts, the Monero pool and wallet, filesystem artifacts, process disguises, CVEs.
+- **[`iocs.txt`](iocs.txt)**: hashes, C2 IPs with abuse contacts, the Monero pool and wallet, filesystem artifacts, process disguises, CVEs, a timeline, an ATT&CK mapping, and which indicators public reporting already backs.
 - **[`check-my-box.sh`](check-my-box.sh)**: read-only triage. Checks the specific tells from this incident and changes nothing.
 
 ## Run the checklist
 
+Read it before you run it as root.
+
 ```sh
 curl -O https://raw.githubusercontent.com/lukeslp/redtail-ioc/main/check-my-box.sh
+less check-my-box.sh
 sudo bash check-my-box.sh
 ```
 
-A clean run isn't proof you're safe, and a hit isn't proof you're owned. Both mean look closer.
+A clean run isn't proof you're safe, and a hit isn't proof you're owned. Both mean look closer. `[!]` is a hit, `[?]` is a judgment call. The script trusts the box's own `ps`, `ss` and `find`, so a rootkit that swapped them or hooks libc can hide from it; if you already doubt the box, cross-check with a static busybox or from a rescue boot.
 
 ## The short version of how it got in
 
@@ -47,4 +50,4 @@ Password SSH and root login were enabled. Evidence points to brute-force access,
 - [Bluesky](https://bsky.app/profile/lukesteuber.com)
 - [Website](https://lukesteuber.com)
 
-*don't tell him about the rest, man. I used to be so stoked about AI as a kid. Now they're thirsty little racist bug hunters.
+*don't tell him about the rest, man. I used to be so stoked about robots as a kid. Now they're thirsty little racist bug hunters.
