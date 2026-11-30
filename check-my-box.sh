@@ -3,8 +3,16 @@
 # XorDDoS / MoneroOcean. Writeup: lukesteuber.com/writing/redtail-compromise
 # Read-only; run as root for the checks that need it. Looks for the tells from
 # that one incident, nothing cleverer. CC0, Luke Steuber.
+#
+# It runs the box's own ps, ss, find, grep and bash. A rootkit that replaced
+# them, or hooks libc through /etc/ld.so.preload, can hide from every check
+# here. On a box you already doubt, cross-check with a static busybox
+# ('busybox ps', 'busybox netstat -tnp') or mount the disk from a rescue boot.
 
 set -u
+# System binaries only, not whatever a planted PATH entry shadows them with.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 hits=0
 # Known-bad hashes from iocs.txt.
 known_hashes="59c29436755b0778e968d49feeae20ed65f5fa5e35f9f7965b8ed93420db91e5
