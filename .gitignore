@@ -1,0 +1,13 @@
+# OS metadata and editor backups
+.DS_Store
+._*
+Thumbs.db
+*~
+*.swp
+*.swo
+*.bak
+
+# Local triage output
+/triage-output/
+/check-my-box-output*.txt
+*.log

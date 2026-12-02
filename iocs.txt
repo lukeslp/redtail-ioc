@@ -1,6 +1,7 @@
 # Indicators of Compromise: RedTail / XorDDoS / MoneroOcean on a Linux host
 # Incident date: 2026-07-07
-# Compiled by Luke Steuber. Public-domain; reuse freely.
+# Public domain; reuse freely.
+# <victim-hostname> and <victim-user> are redacted identifiers, not literal IOCs.
 # Malware binaries are NOT distributed here. Pull samples from ThreatFox by hash.
 
 ## SHA-256 hashes
@@ -24,10 +25,10 @@ fe06ffa4ef7b99653a7affe15c27f0687cb21320e5651ec76cc90f2aadd83ce0  /usr/lib/libud
 ## Monero mining
 pool:   gulf.moneroocean.stream:10256   (a public pool and one of its standard ports; the wallet is the specific indicator)
 wallet: 48JfxTN2pmPeVXGrHQW2X45XyFPvGLvohjU6SBDnh6XKWX6KcbzXuwPim31npkBxykUQBjosdAF9XXL5JauKePP8CmnvREV
-worker: dreamer   (the miner names the worker after the victim hostname)
+worker: <victim-hostname>   (redacted; the miner names the worker after the victim hostname)
 
 ## Filesystem artifacts
-/home/coolhand/1                                   DirtyFrag local-privilege-escalation binary
+/home/<victim-user>/1                              DirtyFrag local-privilege-escalation binary
 /.ssh/authorized_keys  /.profile                   attacker files at the filesystem root (2026-06-30)
 root crontab @reboot entry                          relaunches the hidden RedTail payload at /
 /.51qiA7BTDvFwSsYV5pT5e2LKKZKuw                     RedTail payload (hidden, filesystem root)
@@ -57,7 +58,7 @@ root crontab @reboot entry                          relaunches the hidden RedTai
 CVE-2026-43284, CVE-2026-43500  (Linux kernel ESP / rxrpc local privilege escalation)
 
 ## Timeline (2026-07-07 times are CDT from auth logs; 2026-06-30 times are file mtimes)
-2026-06-30 15:51        DirtyFrag binary /home/coolhand/1 appears
+2026-06-30 15:51        DirtyFrag binary /home/<victim-user>/1 appears
 2026-06-30 15:57        attacker /.ssh/authorized_keys and /.profile appear
 2026-06-30 16:02        fake systemd-resolvd MoneroOcean persistence installed
 2026-07-07 15:03:53     accepted root password login from 130.12.180.51 (during my cleanup)

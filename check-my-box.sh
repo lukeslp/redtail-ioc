@@ -2,7 +2,7 @@
 # check-my-box.sh - my triage notes from one box that got popped: RedTail /
 # XorDDoS / MoneroOcean. Writeup: lukesteuber.com/writing/redtail-compromise
 # Read-only; run as root for the checks that need it. Looks for the tells from
-# that one incident, nothing cleverer. CC0, Luke Steuber.
+# that one incident, nothing cleverer. CC0.
 #
 # It runs the box's own ps, ss, find, grep and bash. A rootkit that replaced
 # them, or hooks libc through /etc/ld.so.preload, can hide from every check
